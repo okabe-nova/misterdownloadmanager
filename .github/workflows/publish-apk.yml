@@ -1,0 +1,49 @@
+# Publishes the arm64 debug APK of a finished Android run as a release asset.
+# GitHub's artifact downloads need a signed-in session; a release asset can be fetched without one.
+name: Publish APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The Android run whose android-debug-apks artifact to publish
+        required: true
+        default: "48284906827"
+      tag:
+        description: Release tag to publish under
+        required: true
+        default: apk-arm64-preview
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download the run's APK artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-debug-apks
+          path: apks
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Show what came down
+        run: find apks -type f -exec ls -l {} +
+
+      - name: Create the release and attach the full-edition APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          apk=apks/full/debug/app-full-debug.apk
+          [ -f "$apk" ] || { echo "no $apk in the artifact" >&2; exit 1; }
+          cp "$apk" app-full-debug.apk
+          gh release create "$TAG" app-full-debug.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "MDM Android preview (arm64 debug APK)" \
+            --notes "Debug build of the upstream Android preview app (full edition, arm64-v8a), from the fork's Android workflow run $RUN_ID. Signed with the debug key, so it installs from outside Play."
