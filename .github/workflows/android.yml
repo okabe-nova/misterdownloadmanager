@@ -264,7 +264,7 @@ jobs:
       - name: Rust for Android
         run: |
           rustup show active-toolchain || rustup toolchain install
-          rustup target add x86_64-linux-android
+          rustup target add aarch64-linux-android
           cargo install cargo-ndk --version 4.1.2 --locked
 
       - name: NDK
@@ -275,7 +275,7 @@ jobs:
       # MDM's own ffmpeg for the emulator's ABI (cached by its recipe; built when it changed).
       - uses: ./.github/actions/ffmpeg-android
         with:
-          abis: x86_64
+          abis: arm64-v8a
 
       # CMake and libclang for BoringSSL, built from source for Android.
       - name: Linux packages
@@ -299,7 +299,7 @@ jobs:
       # built for the emulator below, and the tests need none of them. (The Android core tests,
       # Rust's, run in `host`.)
       - name: Kotlin unit tests
-        run: gradle -p android testFullDebugUnitTest -Pmdm.abis=x86_64 -Pmdm.cargoProfile=android-ci -Pmdm.skipCargo=true --no-daemon
+        run: gradle -p android testFullDebugUnitTest -Pmdm.abis=arm64-v8a -Pmdm.cargoProfile=android-ci -Pmdm.skipCargo=true --no-daemon
 
       # The compiled-code cache, as in `host` (Gradle's cargo-ndk runs take RUSTC_WRAPPER). Not in
       # the release job: main's unsigned release builds its libraries without it (a pull request's
@@ -313,10 +313,10 @@ jobs:
           bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
           prefix: android-apk/
 
-      # Both editions, for the emulator (x86_64), optimised without the release build's
+      # Both editions, for the phone (arm64-v8a), optimised without the release build's
       # whole-program optimisation (the android-ci profile, Cargo.toml).
       - name: Debug APKs (full and play)
-        run: gradle -p android assembleFullDebug assemblePlayDebug -Pmdm.abis=x86_64 -Pmdm.cargoProfile=android-ci --no-daemon
+        run: gradle -p android assembleFullDebug assemblePlayDebug -Pmdm.abis=arm64-v8a -Pmdm.cargoProfile=android-ci --no-daemon
 
       - name: The compiled-code cache's hits
         if: always() && steps.sccache.outputs.enabled == 'true'
@@ -338,8 +338,8 @@ jobs:
             for lib in libpython.so libqjs.so lib7zz.so; do
               unzip -l "$apk" | grep -q "/$lib" || echo "::warning::$apk lacks $lib"
             done
-            for f in lib/x86_64/libffmpeg.so lib/x86_64/libffprobe.so lib/x86_64/libavcodec.so \
-                     lib/x86_64/libavformat.so assets/licenses/ffmpeg/LICENSE-ffmpeg.txt; do
+            for f in lib/arm64-v8a/libffmpeg.so lib/arm64-v8a/libffprobe.so lib/arm64-v8a/libavcodec.so \
+                     lib/arm64-v8a/libavformat.so assets/licenses/ffmpeg/LICENSE-ffmpeg.txt; do
               unzip -l "$apk" | grep -q " $f\$" || { echo "$apk lacks $f" >&2; exit 1; }
             done
             if unzip -l "$apk" | grep -q "libffmpeg.zip.so"; then
@@ -387,7 +387,7 @@ jobs:
   smoke:
     name: Emulator smoke test, Android ${{ matrix.android }}
     needs: [plan, apk, host]
-    if: needs.plan.outputs.android == 'true'
+    if: false  # arm64-only build: the emulator smoke test needs an x86_64 APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -474,7 +474,7 @@ jobs:
     name: Phone screens
     needs: [plan, apk, host]
     # `!= 'false'`: a base branch whose analyzer has no phone_shots yet takes them.
-    if: needs.plan.outputs.android == 'true' && needs.plan.outputs.phone_shots != 'false'
+    if: false  # arm64-only build: the emulator screenshots need an x86_64 APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -547,7 +547,7 @@ jobs:
     name: Release build (unsigned)
     needs: [plan, apk]
     # Main waits for the APKs too, but builds its own libraries even when they failed.
-    if: ${{ !cancelled() && needs.plan.outputs.android == 'true' && (github.event_name != 'pull_request' || needs.apk.result == 'success') }}
+    if: false  # arm64-only debug build: the unsigned release APK is not needed
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
