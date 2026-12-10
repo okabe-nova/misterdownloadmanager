@@ -1,0 +1,159 @@
+# Builds the full edition's release APK (R8-minified, shrunk) for arm64-v8a and publishes it as a
+# release asset, signed with the preview key in android/preview-signing/ so a phone installs it.
+#
+# The release variant's package is com.misterdownloadmanager.android; the debug preview's is
+# com.misterdownloadmanager.android.debug, so the two install side by side. Nothing here needs the
+# maintainer's release key (android/RELEASING.md), the x86_64 ABI or the emulator jobs, and
+# android.yml is left as it is.
+name: Preview release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish under
+        required: true
+        default: apk-arm64-release
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  NDK_VERSION: "28.2.13676358"
+  GRADLE_VERSION: "8.14.3"
+
+jobs:
+  release-apk:
+    name: Release APK (full, arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Rust for Android
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      # MDM's own ffmpeg for the phone's ABI (cached by its recipe; built when it changed).
+      - uses: ./.github/actions/ffmpeg-android
+        with:
+          abis: arm64-v8a
+
+      # CMake and libclang for BoringSSL, built from source for Android.
+      - name: Linux packages
+        timeout-minutes: 20
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' | sudo tee /etc/apt/apt.conf.d/80-mdm-ci >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y cmake libclang-dev
+
+      - id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: android-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-cargo-
+
+      # The release build type signs with the key MDM_ANDROID_KEYSTORE_PROPS names
+      # (android/app/build.gradle.kts). The key is the repository secret
+      # MDM_PREVIEW_KEYSTORE_B64: a base64 PKCS12 keystore, alias androiddebugkey, store and key
+      # password android, subject CN=Android Debug. Its fingerprint is checked below, so a wrong
+      # secret fails the run in a minute instead of shipping an APK signed by something else.
+      - name: Preview signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.MDM_PREVIEW_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEYSTORE_B64" ] || { echo "MDM_PREVIEW_KEYSTORE_B64 is empty" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/signing"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/signing/preview.keystore"
+          cat > "$RUNNER_TEMP/signing/keystore.properties" <<'PROPS'
+          storeFile=preview.keystore
+          storePassword=android
+          keyAlias=androiddebugkey
+          keyPassword=android
+          PROPS
+          keytool -list -v -keystore "$RUNNER_TEMP/signing/preview.keystore" -storepass android \
+            | grep -E 'Alias name|SHA256:'
+          got=$(keytool -list -v -keystore "$RUNNER_TEMP/signing/preview.keystore" -storepass android \
+            | sed -n 's/.*SHA256: //p')
+          want=4A:3E:3F:B1:E6:AF:5B:D6:7A:61:E1:D5:D4:77:47:D7:A2:1C:23:27:C7:8B:CC:A1:EE:43:FB:9F:4D:2E:47:51
+          [ "$got" = "$want" ] || { echo "the secret isn't the preview key ($got)" >&2; exit 1; }
+          echo "MDM_ANDROID_KEYSTORE_PROPS=$RUNNER_TEMP/signing/keystore.properties" >> "$GITHUB_ENV"
+
+      # The full edition only, for the phone (arm64-v8a): the release build type, minified and
+      # shrunk, its libraries built with the android-ci profile (Cargo.toml) as the upstream CI's
+      # release builds do.
+      - name: Release APK
+        run: gradle -p android assembleFullRelease -Pmdm.abis=arm64-v8a -Pmdm.cargoProfile=android-ci --no-daemon
+
+      - name: What the APK carries
+        run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/full/release/app-full-release.apk
+          ls -l "$apk"
+          unzip -l "$apk" | grep -E 'lib/|AndroidManifest' | sort -k4
+          unzip -l "$apk" | grep -q ' lib/arm64-v8a/libmdm.so$' || { echo "$apk lacks libmdm.so" >&2; exit 1; }
+          for f in lib/arm64-v8a/libffmpeg.so lib/arm64-v8a/libffprobe.so; do
+            unzip -l "$apk" | grep -q " $f\$" || { echo "$apk lacks $f" >&2; exit 1; }
+          done
+          unzip -l "$apk" | grep -q ' assets/licenses/ffmpeg/LICENSE-ffmpeg.txt$' \
+            || echo "::warning::$apk lacks ffmpeg's licence"
+          if unzip -l "$apk" | grep -q ' lib/x86_64/'; then
+            echo "$apk carries x86_64 libraries" >&2
+            exit 1
+          fi
+
+      # apksigner's own verdict, and the certificate it read: the preview key, CN=Android Debug.
+      - name: Signature
+        run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/full/release/app-full-release.apk
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/certs.txt"
+          grep -q 'CN=Android Debug' "$RUNNER_TEMP/certs.txt" || { echo "not signed with the preview key" >&2; exit 1; }
+          {
+            echo '### Release APK'
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/certs.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [ "$TAG" != "apk-arm64-preview" ] || { echo "refusing to touch the existing debug preview release" >&2; exit 1; }
+          apk=android/app/build/outputs/apk/full/release/app-full-release.apk
+          cp "$apk" app-full-release.apk
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" app-full-release.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "MDM Android preview (arm64 release APK)" \
+            --notes "Release build (R8, shrunk) of the upstream Android app, full edition, arm64-v8a, signed with the preview key in android/preview-signing/. Its package is com.misterdownloadmanager.android, so it installs beside the debug preview (com.misterdownloadmanager.android.debug). Built by the Preview release APK workflow, run ${{ github.run_id }}."
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --template '{{range .assets}}{{.name}} {{.size}} bytes{{"\n"}}{{end}}'
